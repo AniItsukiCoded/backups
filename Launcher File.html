@@ -7,6 +7,9 @@
 <meta name="theme-color" content="#0c0c0c">
 <title>Itsukis Chat Hub Launcher</title>
 <link rel="icon" type="image/png" href="https://aniitsukicoded.github.io/backups/icon.png">
+<link rel="preconnect" href="https://api.github.com" crossorigin>
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="preconnect" href="https://raw.githubusercontent.com" crossorigin>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 html,body{width:100%;height:100%;min-height:100%;background:#0c0c0c;color:#eeeeee}
@@ -20,8 +23,6 @@ body{
   background:#0c0c0c;color:#eeeeee;
   transition:opacity .34s ease,visibility 0s .34s;
 }
-#boot.done{opacity:0;visibility:hidden;pointer-events:none}
-#boot .b-stars,#boot .b-orb{display:none}
 #boot .bw{text-align:center;padding:24px;animation:bootIn .6s cubic-bezier(.22,1,.36,1) both}
 @keyframes bootIn{from{opacity:0;transform:translateY(14px) scale(.97)}}
 #boot .bring{
@@ -77,25 +78,188 @@ body{
   </div>
 </div>
 <script>
+/* Loads the launcher straight from the files in the repo's src/ folder and puts
+   them together in the browser, the same way the build does, so whatever is
+   on GitHub is what runs. Edit a file there and the next load has it.
+
+   Built for speed:
+   - Every file is kept in this browser along with the commit it came from.
+   - ONE GitHub API call asks for the newest commit. Same commit: the launcher
+     is put together from the kept files and starts at once, no downloads.
+   - New commit: one more API call lists which files changed, and only those
+     are downloaded (from jsDelivr at that exact commit, then raw GitHub).
+   - The API gets 1.5 seconds. If it's slow, blocked or over its hourly limit
+     (60 calls per network), the kept copy starts straight away and a fresh
+     one is fetched quietly in the background for next time. The API is left
+     alone until GitHub says the limit has reset.
+   - Nothing kept yet: everything is downloaded once, all in parallel.
+
+   Backups, in order, when downloading fails: jsDelivr at the commit, raw
+   GitHub, jsDelivr at the branch, the ready-made index.html in the repo, the
+   kept copy, and finally a copy embedded in this page (the about:blank and
+   separate-tab copies carry one).
+*/
 (function(){
   'use strict';
-  var URL_='https://raw.githubusercontent.com/AniItsukiCoded/backups/main/launcher.html';
-  var CACHE_KEY='ich.launcherCache';
-  var TIMEOUT_MS=8000,busy=false;
+  var REPO='jace01b-web/ICH-launcher-site',BRANCH='main';
+  var RAW=function(ref){return 'https://raw.githubusercontent.com/'+REPO+'/'+ref+'/'};
+  var CDN=function(ref){return 'https://cdn.jsdelivr.net/gh/'+REPO+'@'+ref+'/'};
+  var API='https://api.github.com/repos/'+REPO;
+  var K_FILES='ich.launcherFiles',K_HTML='ich.launcherCache',K_LIMIT='ich.apiLimitUntil';
+  var API_MS=1500,FILE_MS=12000,STALE_MS=10*60000,busy=false;
+  /* built at runtime so the build can never mistake these for its own markers */
+  var INCLUDE=new RegExp('^\\s*/\\* @include (\\S+) \\*/\\s*$');
+  var TOKEN=new RegExp('/\\*@(datauri|jsstring) (\\S+)\\*/null','g');
+  var MIME={webp:'image/webp',png:'image/png',svg:'image/svg+xml',jpg:'image/jpeg',jpeg:'image/jpeg',gif:'image/gif'};
 
   function $(id){return document.getElementById(id)}
-  function setMessage(value){$('message').textContent=value}
-  function setProgress(value){$('fill').style.width=value+'%'}
-  function run(html){document.open();document.write(html);document.close()}
+  function setMessage(v){$('message').textContent=v}
+  function setProgress(v){$('fill').style.width=Math.max(0,Math.min(100,v))+'%'}
+  function get(k){try{return localStorage.getItem(k)}catch(_){return null}}
+  function put(k,v){try{localStorage.setItem(k,v);return true}catch(_){return false}}
+  function del(k){try{localStorage.removeItem(k)}catch(_){}}
+  function looksRight(h){return typeof h==='string'&&h.length>20000&&/<html/i.test(h)&&/<\/html>/i.test(h)}
 
-  function fromCache(){
-    try{
-      var cached=localStorage.getItem(CACHE_KEY);
-      if(cached&&cached.toLowerCase().indexOf('<html')!==-1){run(cached);return true}
-    }catch(_){}
-    return false;
+  /* replace this page once it has finished parsing, never from inside the parser */
+  var started=false;
+  function run(html){
+    if(started)return;started=true;
+    setProgress(100);
+    var go=function(){document.open();document.write(html);document.close()};
+    if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',function(){setTimeout(go,0)});
+    else setTimeout(go,0);
+  }
+  function timed(url,ms,opts){
+    var ctrl=window.AbortController?new AbortController():null;
+    var t=setTimeout(function(){if(ctrl)ctrl.abort()},ms);
+    opts=opts||{};opts.signal=ctrl?ctrl.signal:undefined;
+    return fetch(url,opts).then(function(r){clearTimeout(t);return r},function(e){clearTimeout(t);throw e});
   }
 
+  /* ---- the kept files ---- */
+  function readKept(){
+    try{var k=JSON.parse(get(K_FILES)||'null');if(k&&k.files&&k.files['launcher.html'])return k}catch(_){}
+    return null;
+  }
+  function keep(files,sha){
+    var v=JSON.stringify({sha:sha||'',t:Date.now(),files:files});
+    /* the old single-file copy is no longer needed once the files are kept */
+    del(K_HTML);
+    if(!put(K_FILES,v)){del(K_FILES);put(K_FILES,v)}
+  }
+
+  /* ---- the GitHub API: newest commit, and what changed since ours ---- */
+  function limited(r){
+    if(r.status===403||r.status===429){
+      var reset=+r.headers.get('x-ratelimit-reset')||0;
+      put(K_LIMIT,String(reset?reset*1000:Date.now()+15*60000));
+      return true;
+    }
+    return false;
+  }
+  function apiOK(){return Date.now()>=(+get(K_LIMIT)||0)}
+  function latestSha(){
+    if(!apiOK())return Promise.resolve(null);
+    return timed(API+'/commits/'+BRANCH,API_MS,{cache:'no-store',headers:{Accept:'application/vnd.github.sha'}}).then(function(r){
+      if(limited(r)||!r.ok)return null;
+      return r.text().then(function(s){s=s.trim();return /^[0-9a-f]{40}$/.test(s)?s:null});
+    }).catch(function(){return null});
+  }
+  /* the kept files minus whatever changed between the two commits; null = start over */
+  function unchanged(kept,sha){
+    if(!kept.sha||!apiOK())return Promise.resolve(null);
+    return timed(API+'/compare/'+kept.sha+'...'+sha,4000,{cache:'no-store'}).then(function(r){
+      if(limited(r)||!r.ok)return null;
+      return r.json().then(function(j){
+        if(!j||!j.files||j.files.length>=300)return null;
+        var files={},k;for(k in kept.files)files[k]=kept.files[k];
+        j.files.forEach(function(f){
+          [f.filename,f.previous_filename].forEach(function(n){if(n&&n.indexOf('src/')===0)delete files[n.slice(4)]});
+        });
+        return files;
+      });
+    }).catch(function(){return null});
+  }
+
+  /* ---- download whatever is missing, starting from launcher.html ----
+     Each file is scanned as soon as it arrives, so everything it includes
+     (and the icon and loader it embeds) starts downloading straight away. */
+  function fill(files,base,bust){
+    var need=0,got=0,failed=null,queued={};
+    return new Promise(function(resolve,reject){
+      function check(){if(failed)return;if(got===need)resolve(files)}
+      function scan(rel){
+        var text=files[rel];if(typeof text!=='string'||text.indexOf('b64:')===0)return;
+        text.split('\n').forEach(function(line){var m=INCLUDE.exec(line);if(m)want(m[1],false)});
+        text.replace(TOKEN,function(m,kind,r){want(r,kind==='datauri');return m});
+      }
+      function want(rel,binary){
+        if(queued[rel])return;queued[rel]=1;
+        if(rel in files){scan(rel);return}
+        need++;
+        timed(base+'src/'+rel+(bust?'?v='+bust:''),FILE_MS,{cache:bust?'no-store':'default'}).then(function(r){
+          if(!r.ok)throw new Error(rel+': HTTP '+r.status);
+          return binary?r.arrayBuffer():r.text();
+        }).then(function(v){
+          files[rel]=binary?'b64:'+b64(v):v;got++;
+          setProgress(10+85*got/Math.max(need,1));
+          scan(rel);check();
+        }).catch(function(e){if(!failed){failed=e;reject(e)}});
+      }
+      want('launcher.html',false);check();
+    });
+  }
+  function b64(buf){
+    var u=new Uint8Array(buf),s='';
+    for(var i=0;i<u.length;i+=0x8000)s+=String.fromCharCode.apply(null,u.subarray(i,i+0x8000));
+    return btoa(s);
+  }
+  /* ---- put the launcher together from the files, exactly like the build ---- */
+  function assemble(files){
+    function expand(rel,seen){
+      var text=files[rel];
+      if(typeof text!=='string')throw new Error('missing '+rel);
+      if(seen.indexOf(rel)!==-1)throw new Error(rel+' includes itself');
+      return text.split('\n').map(function(line){
+        var m=INCLUDE.exec(line);
+        return m?expand(m[1],seen.concat(rel)).replace(/\n$/,''):line;
+      }).join('\n');
+    }
+    var html=expand('launcher.html',[]).replace(TOKEN,function(m,kind,rel){
+      var v=files[rel];if(typeof v!=='string')throw new Error('missing '+rel);
+      if(kind==='datauri')return '"data:'+(MIME[rel.split('.').pop().toLowerCase()]||'application/octet-stream')+';base64,'+v.slice(4)+'"';
+      return JSON.stringify(v).replace(/<\//g,'<\\/');
+    });
+    if(!looksRight(html))throw new Error('incomplete build');
+    return html;
+  }
+  function tryAssemble(files){try{return assemble(files)}catch(_){return null}}
+  /* download from a list of places in turn; resolves with the files */
+  function download(start,places){
+    var i=0;
+    return new Promise(function(resolve,reject){
+      (function next(){
+        if(i>=places.length)return reject(new Error('all sources failed'));
+        var p=places[i++],copy={},k;for(k in start)copy[k]=start[k];
+        fill(copy,p[0],p[1]).then(function(f){if(tryAssemble(f))resolve(f);else next()},next);
+      })();
+    });
+  }
+  /* the ready-made single file in the repo, as a backup */
+  function single(url){
+    return timed(url,FILE_MS*2,{cache:'no-store'}).then(function(r){
+      if(!r.ok)throw new Error('HTTP '+r.status);return r.text();
+    }).then(function(h){if(!looksRight(h))throw new Error('bad file');return h});
+  }
+  function embedded(){
+    var e=$('ichfb');if(!e)return null;
+    try{
+      var r=atob(e.textContent.trim());
+      try{return decodeURIComponent(escape(r))}catch(_){}
+      var u=new Uint8Array(r.length);for(var i=0;i<r.length;i++)u[i]=r.charCodeAt(i);
+      return new TextDecoder('utf-8').decode(u);
+    }catch(_){return null}
+  }
   function fail(){
     busy=false;
     document.body.classList.add('failed');
@@ -103,34 +267,54 @@ body{
     setProgress(0);
   }
 
+  /* everything has failed to download: the kept copy, then the embedded one */
+  function lastResort(keptHtml){
+    if(looksRight(keptHtml))return run(keptHtml);
+    var old=get(K_HTML);if(looksRight(old))return run(old);
+    var fb=embedded();if(looksRight(fb))return run(fb);
+    fail();
+  }
+  function fullChain(sha,keptHtml){
+    var stamp=Date.now(),places=[];
+    if(sha){places.push([CDN(sha)]);places.push([RAW(sha)])}
+    places.push([RAW(BRANCH),stamp]);places.push([CDN(BRANCH)]);
+    download({},places).then(function(f){keep(f,sha);run(assemble(f))},function(){
+      single(RAW(BRANCH)+'index.html?v='+stamp).catch(function(){return single(CDN(sha||BRANCH)+'index.html')})
+        .then(function(h){put(K_HTML,h);run(h)},function(){lastResort(keptHtml)});
+    });
+  }
+
   function load(){
     if(busy)return;
-    busy=true;
+    busy=true;started=false;
     document.body.classList.remove('failed');
     setMessage('Getting things ready…');
-    setProgress(42);
-
-    var ctrl=window.AbortController?new AbortController():null;
-    var timer=setTimeout(function(){if(ctrl)ctrl.abort()},TIMEOUT_MS);
-
-    fetch(URL_+'?v='+Date.now(),{
-      cache:'no-store',
-      signal:ctrl?ctrl.signal:undefined
-    })
-    .then(function(response){
-      if(!response.ok)throw new Error('HTTP '+response.status);
-      return response.text();
-    })
-    .then(function(html){
-      clearTimeout(timer);
-      if(html.toLowerCase().indexOf('<html')===-1)throw new Error('Unexpected response');
-      try{localStorage.setItem(CACHE_KEY,html)}catch(_){}
-      setProgress(100);
-      setTimeout(function(){run(html)},100);
-    })
-    .catch(function(){
-      clearTimeout(timer);
-      if(!fromCache())fail();
+    setProgress(8);
+    var kept=readKept(),keptHtml=kept?tryAssemble(kept.files):null;
+    if(!keptHtml)kept=null;
+    latestSha().then(function(sha){
+      /* 1. nothing newer: start from the kept files */
+      if(sha&&kept&&sha===kept.sha)return run(keptHtml);
+      /* 2. newer commit: only what changed */
+      if(sha&&kept){
+        setMessage('Getting the newest version…');
+        return unchanged(kept,sha).then(function(start){
+          if(!start)return fullChain(sha,keptHtml);
+          download(start,[[CDN(sha)],[RAW(sha)]]).then(function(f){keep(f,sha);run(assemble(f))},function(){fullChain(sha,keptHtml)});
+        });
+      }
+      /* 3. no answer from the API: start the kept copy now, refresh it behind the scenes */
+      if(!sha&&kept){
+        run(keptHtml);
+        if(Date.now()-(kept.t||0)>STALE_MS){
+          var stamp=Date.now();
+          download({},[[RAW(BRANCH),stamp],[CDN(BRANCH)]]).then(function(f){keep(f,'')},function(){});
+        }
+        return;
+      }
+      /* 4. nothing kept yet: download everything once */
+      setMessage('Getting the newest version…');
+      fullChain(sha,null);
     });
   }
 
