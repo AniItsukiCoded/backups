@@ -105,7 +105,11 @@ body{
   var RAW=function(ref){return 'https://raw.githubusercontent.com/'+REPO+'/'+ref+'/'};
   var CDN=function(ref){return 'https://cdn.jsdelivr.net/gh/'+REPO+'@'+ref+'/'};
   var API='https://api.github.com/repos/'+REPO;
-  var K_FILES='ich.launcherFiles',K_HTML='ich.launcherCache',K_LIMIT='ich.apiLimitUntil';
+  var K_FILES='ich.launcherFiles',K_HTML='ich.launcherHtml',K_LIMIT='ich.apiLimitUntil';
+  /* The old single-file loader kept its copy under ich.launcherCache. That copy is
+     the old launcher, from before the files were split, and there's no telling how
+     old it is, so it's thrown away rather than ever being shown. */
+  try{localStorage.removeItem('ich.launcherCache')}catch(_){}
   var API_MS=1500,FILE_MS=12000,STALE_MS=10*60000,busy=false;
   /* built at runtime so the build can never mistake these for its own markers */
   var INCLUDE=new RegExp('^\\s*/\\* @include (\\S+) \\*/\\s*$');
